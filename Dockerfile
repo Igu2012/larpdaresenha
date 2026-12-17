@@ -1,25 +1,25 @@
 FROM eclipse-temurin:21-jre-alpine
 
-RUN apk add --no-cache curl jq
+RUN apk add --no-cache curl python3
 
 WORKDIR /proxy
 RUN mkdir -p /proxy/plugins
 
-# Baixa a build mais recente do Velocity via PaperMC Fill API v3 (com User-Agent exigido pela API)
-RUN UA="eaglercraft-aternos-proxy/1.0 (https://github.com)" && \
-    VELOCITY_URL=$(curl -fsSL -A "$UA" "https://papermc.io" | jq -r '[.[] | select(.downloads."server:default".url != null)] | .[0].downloads."server:default".url') && \
-    if [ -z "$VELOCITY_URL" ] || [ "$VELOCITY_URL" = "null" ]; then \
-      LATEST_VER=$(curl -fsSL -A "$UA" "https://papermc.io" | jq -r '.versions | to_entries | .[-1].value[-1]'); \
-      VELOCITY_URL=$(curl -fsSL -A "$UA" "https://papermc.io" | jq -r '[.[] | select(.downloads."server:default".url != null)] | .[0].downloads."server:default".url'); \
-    fi && \
-    echo "Baixando Velocity de: $VELOCITY_URL" && \
-    curl -fsSL -A "$UA" -o /proxy/velocity.jar "$VELOCITY_URL"
+RUN python3 -c 'import urllib.request, json; \
+    req = lambda u: json.loads(urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "eagler-proxy/1.0"})).read()); \
+    proj = req("https://fill.papermc.io/v3/projects/velocity"); \
+    ver = list(proj["versions"].values())[-1][-1]; \
+    builds = req(f"https://fill.papermc.io/v3/projects/velocity/versions/{ver}/builds"); \
+    url = next(b["downloads"]["server:default"]["url"] for b in builds if b.get("downloads", {}).get("server:default")); \
+    print("Baixando Velocity:", url); \
+    urllib.request.urlretrieve(url, "/proxy/velocity.jar")'
 
-# Baixa automaticamente a versao mais recente do EaglercraftXServer para Velocity via Modrinth
-RUN UA="eaglercraft-aternos-proxy/1.0 (https://github.com)" && \
-    EAGLER_URL=$(curl -fsSL -A "$UA" "https://modrinth.com" | jq -r '.[0].files[0].url') && \
-    echo "Baixando EaglerXServer de: $EAGLER_URL" && \
-    curl -fsSL -A "$UA" -o /proxy/plugins/EaglerXServer.jar "$EAGLER_URL"
+RUN python3 -c 'import urllib.request, json; \
+    req = urllib.request.Request("https://api.modrinth.com/v2/project/eaglercraftxserver/version?loaders=%5B%22velocity%22%5D", headers={"User-Agent": "eagler-proxy/1.0"}); \
+    data = json.loads(urllib.request.urlopen(req).read()); \
+    url = data[0]["files"][0]["url"]; \
+    print("Baixando EaglerXServer:", url); \
+    urllib.request.urlretrieve(url, "/proxy/plugins/EaglerXServer.jar")'
 
 COPY start.sh /proxy/start.sh
 RUN chmod +x /proxy/start.sh
