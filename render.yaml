@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: eaglercraft-aternos-proxy
+    name: larpdaresenha
     runtime: docker
     plan: free
     dockerfilePath: ./Dockerfile
