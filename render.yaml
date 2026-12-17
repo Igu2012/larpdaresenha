@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: eaglercraft-aternos-proxy
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    envVars:
+      - key: TARGET_TCP
+        sync: false
