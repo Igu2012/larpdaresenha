@@ -3,16 +3,20 @@ const net = require('net');
 const dns = require('dns').promises;
 const fs = require('fs');
 const path = require('path');
+const zlib = require('zlib');
+const crypto = require('crypto');
 const { spawn } = require('child_process');
 const httpProxy = require('http-proxy');
+const WebSocket = require('ws');
 
 const PORT = parseInt(process.env.PORT || '10000', 10);
 const VELOCITY_PORT = 25577;
 const TARGET_TCP = (process.env.TARGET_TCP || '127.0.0.1:25565').trim();
 const PROXY_DIR = '/proxy';
+const SERVER_UUID = crypto.randomUUID();
 
 const proxy = httpProxy.createProxyServer({
-  ws: true,
+  ws: false,
   changeOrigin: false,
   xfwd: false
 });
@@ -80,6 +84,134 @@ function parseMotdComponent(comp) {
   return prefix + text + extra;
 }
 
+// Gera buffer RGBA 64x64 padrao caso o servidor ainda nao tenha enviado favicon
+function buildDefaultIconRGBA() {
+  const buf = Buffer.alloc(64 * 64 * 4);
+  for (let y = 0; y < 64; y++) {
+    for (let x = 0; x < 64; x++) {
+      const i = (y * 64 + x) * 4;
+      if (y < 20) {
+        buf[i] = 68; buf[i + 1] = 189; buf[i + 2] = 50; buf[i + 3] = 255;
+      } else {
+        buf[i] = 120; buf[i + 1] = 85; buf[i + 2] = 58; buf[i + 3] = 255;
+      }
+    }
+  }
+  return buf;
+}
+
+// Decodifica PNG 64x64 (qualquer tipo de cor PNG) em buffer RGBA puro de 16384 bytes para o Eaglercraft
+function decodePng64ToRGBA(pngBuffer) {
+  try {
+    if (!pngBuffer || pngBuffer.length < 33) return null;
+    if (pngBuffer.readUInt32BE(0) !== 0x89504e47) return null;
+
+    let pos = 8;
+    let width = 0, height = 0, bitDepth = 0, colorType = 0;
+    let palette = null;
+    let trns = null;
+    const idatChunks = [];
+
+    while (pos + 8 <= pngBuffer.length) {
+      const len = pngBuffer.readUInt32BE(pos);
+      const type = pngBuffer.toString('ascii', pos + 4, pos + 8);
+      const data = pngBuffer.slice(pos + 8, pos + 8 + len);
+      pos += 12 + len;
+
+      if (type === 'IHDR') {
+        width = data.readUInt32BE(0);
+        height = data.readUInt32BE(4);
+        bitDepth = data[8];
+        colorType = data[9];
+      } else if (type === 'PLTE') {
+        palette = data;
+      } else if (type === 'tRNS') {
+        trns = data;
+      } else if (type === 'IDAT') {
+        idatChunks.push(data);
+      } else if (type === 'IEND') {
+        break;
+      }
+    }
+
+    if (width !== 64 || height !== 64 || bitDepth !== 8) return null;
+
+    const channelsMap = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
+    const bpp = channelsMap[colorType];
+    if (!bpp) return null;
+
+    const inflated = zlib.inflateSync(Buffer.concat(idatChunks));
+    const stride = width * bpp;
+    const raw = Buffer.alloc(height * stride);
+
+    const paeth = (a, b, c) => {
+      const p = a + b - c;
+      const pa = Math.abs(p - a);
+      const pb = Math.abs(p - b);
+      const pc = Math.abs(p - c);
+      if (pa <= pb && pa <= pc) return a;
+      if (pb <= pc) return b;
+      return c;
+    };
+
+    let inPos = 0;
+    for (let y = 0; y < height; y++) {
+      const filter = inflated[inPos++];
+      const rowOut = y * stride;
+      const prevOut = (y - 1) * stride;
+
+      for (let x = 0; x < stride; x++) {
+        const val = inflated[inPos++];
+        const a = x >= bpp ? raw[rowOut + x - bpp] : 0;
+        const b = y > 0 ? raw[prevOut + x] : 0;
+        const c = (x >= bpp && y > 0) ? raw[prevOut + x - bpp] : 0;
+
+        if (filter === 0) raw[rowOut + x] = val;
+        else if (filter === 1) raw[rowOut + x] = (val + a) & 0xff;
+        else if (filter === 2) raw[rowOut + x] = (val + b) & 0xff;
+        else if (filter === 3) raw[rowOut + x] = (val + ((a + b) >> 1)) & 0xff;
+        else if (filter === 4) raw[rowOut + x] = (val + paeth(a, b, c)) & 0xff;
+      }
+    }
+
+    const rgba = Buffer.alloc(64 * 64 * 4);
+    for (let i = 0; i < 64 * 64; i++) {
+      const src = i * bpp;
+      const dst = i * 4;
+      if (colorType === 6) {
+        rgba[dst] = raw[src]; rgba[dst + 1] = raw[src + 1]; rgba[dst + 2] = raw[src + 2]; rgba[dst + 3] = raw[src + 3];
+      } else if (colorType === 2) {
+        rgba[dst] = raw[src]; rgba[dst + 1] = raw[src + 1]; rgba[dst + 2] = raw[src + 2]; rgba[dst + 3] = 255;
+      } else if (colorType === 3 && palette) {
+        const idx = raw[src];
+        rgba[dst] = palette[idx * 3] || 0;
+        rgba[dst + 1] = palette[idx * 3 + 1] || 0;
+        rgba[dst + 2] = palette[idx * 3 + 2] || 0;
+        rgba[dst + 3] = (trns && idx < trns.length) ? trns[idx] : 255;
+      } else if (colorType === 4) {
+        rgba[dst] = raw[src]; rgba[dst + 1] = raw[src]; rgba[dst + 2] = raw[src]; rgba[dst + 3] = raw[src + 1];
+      } else if (colorType === 0) {
+        rgba[dst] = raw[src]; rgba[dst + 1] = raw[src]; rgba[dst + 2] = raw[src]; rgba[dst + 3] = 255;
+      }
+    }
+    return rgba;
+  } catch (_) {
+    return null;
+  }
+}
+
+const DEFAULT_ONLINE_RGBA = buildDefaultIconRGBA();
+
+let currentStatus = {
+  online: false,
+  playersOnline: 0,
+  playersMax: 0,
+  playerSample: [],
+  motd1: '',
+  motd2: '',
+  iconRGBA: DEFAULT_ONLINE_RGBA
+};
+
 // Faz Server List Ping (SLP) no servidor de destino para pegar icone real, MOTD e players online/max
 async function fetchServerStatus() {
   const { host, port } = await resolveMinecraftTarget(TARGET_TCP);
@@ -130,6 +262,14 @@ async function fetchServerStatus() {
           const sample = (json.players && Array.isArray(json.players.sample))
             ? json.players.sample.map(p => p.name).filter(Boolean)
             : [];
+
+          let iconRGBA = DEFAULT_ONLINE_RGBA;
+          if (json.favicon && json.favicon.startsWith('data:image/png;base64,')) {
+            const pngBuf = Buffer.from(json.favicon.split(',')[1], 'base64');
+            const decoded = decodePng64ToRGBA(pngBuf);
+            if (decoded) iconRGBA = decoded;
+          }
+
           done({
             online: true,
             playersOnline: json.players && typeof json.players.online === 'number' ? json.players.online : 0,
@@ -137,7 +277,7 @@ async function fetchServerStatus() {
             playerSample: sample,
             motd1: (lines[0] || '&aServidor Online').replace(/"/g, "'"),
             motd2: (lines[1] || '').replace(/"/g, "'"),
-            favicon: json.favicon || null
+            iconRGBA
           });
         } catch (_) {}
       }
@@ -145,66 +285,15 @@ async function fetchServerStatus() {
   });
 }
 
-// PNG 64x64 RGBA fallback caso o servidor destino ainda nao tenha enviado favicon
-function writeFallbackIcon(filePath) {
-  const zlib = require('zlib');
-  const w = 64, h = 64;
-  const raw = Buffer.alloc((w * 4 + 1) * h);
-  for (let y = 0; y < h; y++) {
-    const rowStart = y * (w * 4 + 1);
-    raw[rowStart] = 0;
-    for (let x = 0; x < w; x++) {
-      const px = rowStart + 1 + x * 4;
-      if (y < 20) {
-        raw[px] = 68; raw[px + 1] = 189; raw[px + 2] = 50; raw[px + 3] = 255;
-      } else {
-        raw[px] = 120; raw[px + 1] = 85; raw[px + 2] = 58; raw[px + 3] = 255;
-      }
-    }
-  }
-  const chunk = (tag, data) => {
-    const len = Buffer.alloc(4);
-    len.writeUInt32BE(data.length, 0);
-    const crc = Buffer.alloc(4);
-    crc.writeUInt32BE(zlib.crc32(Buffer.concat([Buffer.from(tag), data])) >>> 0, 0);
-    return Buffer.concat([len, Buffer.from(tag), data, crc]);
-  };
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(w, 0);
-  ihdr.writeUInt32BE(h, 4);
-  ihdr[8] = 8; ihdr[9] = 6;
-  const png = Buffer.concat([
-    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    chunk('IHDR', ihdr),
-    chunk('IDAT', zlib.deflateSync(raw)),
-    chunk('IEND', Buffer.alloc(0))
-  ]);
-  fs.writeFileSync(filePath, png);
-}
-
-let lastSnapshot = '';
 let velocityProc = null;
 
-function writeConfigFiles(status) {
+function setupAndStartVelocity() {
   fs.mkdirSync(path.join(PROXY_DIR, 'plugins', 'eaglerxserver'), { recursive: true });
-
-  const iconPath = path.join(PROXY_DIR, 'server-icon.png');
-  if (status && status.favicon && status.favicon.startsWith('data:image/png;base64,')) {
-    const b64 = status.favicon.split(',')[1];
-    fs.writeFileSync(iconPath, Buffer.from(b64, 'base64'));
-  } else if (!fs.existsSync(iconPath)) {
-    writeFallbackIcon(iconPath);
-  }
-
-  const maxPlayers = status ? status.playersMax : parseInt(process.env.MAX_PLAYERS || '20', 10);
-  const onlinePlayers = status ? status.playersOnline : 0;
-  const motd1 = status ? status.motd1 : (process.env.SERVER_MOTD_1 || '&aServidor Eaglercraft');
-  const motd2 = status ? status.motd2 : (process.env.SERVER_MOTD_2 || '&7Conectado ao servidor');
 
   const velocityToml = `config-version = "2.7"
 bind = "127.0.0.1:${VELOCITY_PORT}"
-motd = "${motd1}"
-show-max-players = ${maxPlayers}
+motd = "Eaglercraft Proxy"
+show-max-players = 100
 online-mode = false
 force-key-authentication = false
 prevent-client-proxy-connections = false
@@ -226,16 +315,13 @@ ping-passthrough = "ALL"
   fs.writeFileSync(path.join(PROXY_DIR, 'velocity.toml'), velocityToml);
   fs.writeFileSync(path.join(PROXY_DIR, 'forwarding.secret'), 'eagler-aternos-secret');
 
-  // Configura handshake direto sem bloqueio de skin/certificado para login instantaneo
   const settingsToml = `server_name = "Eaglercraft Proxy"
 eagler_login_timeout = 15000
 enable_is_eagler_player_property = false
 use_modernized_channel_names = true
 http_websocket_compression_level = 6
 http_websocket_ping_intervention = true
-download_vanilla_skins_to_clients = false
-valid_skin_download_urls = []
-update_service_urls = []
+protocol_v4_defrag_send_delay = 0
 
 [protocols]
 min_minecraft_protocol = 3
@@ -245,13 +331,17 @@ protocol_legacy_allowed = true
 protocol_v3_allowed = true
 protocol_v4_allowed = true
 protocol_v5_allowed = true
+
+[skin_service]
+download_vanilla_skins_to_clients = false
+valid_skin_download_urls = []
+
+[update_service]
+enable_update_system = false
+download_latest_certs = false
+download_certs_from = []
 `;
   fs.writeFileSync(path.join(PROXY_DIR, 'plugins', 'eaglerxserver', 'settings.toml'), settingsToml);
-
-  // force_motd_player_count e force_motd_max_players refletem os jogadores reais do Aternos (incluindo Java/Bedrock)
-  const sampleLines = (status && status.playerSample && status.playerSample.length > 0)
-    ? status.playerSample.map(n => `"&a${n.replace(/"/g, '')}"`).join(', ')
-    : (onlinePlayers > 0 ? `"&a${onlinePlayers} jogador(es) online no servidor"` : '');
 
   const listenersToml = `[[listener_list]]
 listener_name = "listener0"
@@ -259,11 +349,7 @@ inject_address = "127.0.0.1:${VELOCITY_PORT}"
 allow_motd = true
 allow_query = true
 show_motd_player_list = true
-force_motd_player_count = ${onlinePlayers}
-force_motd_max_players = ${maxPlayers}
-server_icon = "server-icon.png"
-server_motd = ["${motd1}", "${motd2}"]
-motd_player_list = [${sampleLines}]
+server_motd = ["&aServidor Eaglercraft", "&7Conectado ao Aternos"]
 
 [listener_list.ratelimit]
 disable_ratelimit = ["127.0.0.0/8", "::1/128"]
@@ -274,9 +360,7 @@ motd = { enable = false }
 query = { enable = false }
 `;
   fs.writeFileSync(path.join(PROXY_DIR, 'plugins', 'eaglerxserver', 'listeners.toml'), listenersToml);
-}
 
-function ensureVelocityRunning() {
   if (!velocityProc) {
     velocityProc = spawn('java', [
       '-Xms240M',
@@ -292,85 +376,156 @@ function ensureVelocityRunning() {
   }
 }
 
-function sendReloadToVelocity() {
-  // Recarrega o listeners.toml em tempo real sem derrubar jogadores conectados
-  const reloadMarker = path.join(PROXY_DIR, 'plugins', 'eaglerxserver', '.reload_ts');
-  fs.writeFileSync(reloadMarker, String(Date.now()));
-}
+let lastLogKey = '';
 
-// Sincroniza icone, descricao e contagem de jogadores reais a cada 15 segundos
+// Atualiza o cache do status (Online com dados reais ou Offline nativo) a cada 10 segundos
 async function syncServerMetadata() {
   const status = await fetchServerStatus();
   if (status) {
-    const snap = JSON.stringify({
-      on: status.playersOnline,
-      max: status.playersMax,
-      m1: status.motd1,
-      m2: status.motd2,
-      fav: status.favicon ? status.favicon.slice(0, 64) : ''
-    });
-    if (snap !== lastSnapshot) {
-      console.log(`[Sync] Atualizado (${status.playersOnline}/${status.playersMax}): ${status.motd1}`);
-      lastSnapshot = snap;
-      writeConfigFiles(status);
-      sendReloadToVelocity();
+    currentStatus = status;
+    const key = `ON:${status.playersOnline}/${status.playersMax}:${status.motd1}`;
+    if (key !== lastLogKey) {
+      console.log(`[Sync] ONLINE (${status.playersOnline}/${status.playersMax}): ${status.motd1}`);
+      lastLogKey = key;
     }
-    ensureVelocityRunning();
-  } else if (!velocityProc) {
-    console.log('[Sync] Servidor destino offline/inacessivel no ping, subindo com config padrao...');
-    writeConfigFiles(null);
-    ensureVelocityRunning();
+  } else {
+    currentStatus = {
+      online: false,
+      playersOnline: 0,
+      playersMax: 0,
+      playerSample: [],
+      motd1: '',
+      motd2: '',
+      iconRGBA: DEFAULT_ONLINE_RGBA
+    };
+    if (lastLogKey !== 'OFF') {
+      console.log('[Sync] OFFLINE: Servidor Aternos desligado (exibindo Offline padrao do Minecraft).');
+      lastLogKey = 'OFF';
+    }
   }
+  setupAndStartVelocity();
 }
 
-// Servidor HTTP principal (responde /health para o Anti-Sleep e encaminha HTTP/WS para o Velocity na porta 25577)
 const server = http.createServer((req, res) => {
   if (req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ status: 'ok', target: TARGET_TCP }));
+    return res.end(JSON.stringify({
+      status: 'ok',
+      target: TARGET_TCP,
+      minecraftOnline: currentStatus.online,
+      players: `${currentStatus.playersOnline}/${currentStatus.playersMax}`
+    }));
   }
   proxy.web(req, res, {
     target: `http://127.0.0.1:${VELOCITY_PORT}`
   });
 });
 
-const CRLF = String.fromCharCode(13, 10);
+// Intercepta WebSockets:
+// - Se o Aternos estiver ONLINE, responde "Accept: MOTD" com os dados reais (icone + MOTD + players online/max)
+// - Se o Aternos estiver OFFLINE, fecha a conexao sem responder MOTD para o Eaglercraft exibir o visual Offline nativo
+const wss = new WebSocket.Server({ noServer: true });
 
-server.on('upgrade', (req, clientSocket, head) => {
-  clientSocket.setNoDelay(true);
-  const upstream = net.connect(VELOCITY_PORT, '127.0.0.1', () => {
-    upstream.setNoDelay(true);
-    const lines = [`${req.method} ${req.url} HTTP/${req.httpVersion}`];
-    for (let i = 0; i < req.rawHeaders.length; i += 2) {
-      const key = req.rawHeaders[i];
-      if (key.toLowerCase() === 'host') {
-        lines.push(`Host: 127.0.0.1:${VELOCITY_PORT}`);
-      } else {
-        lines.push(`${key}: ${req.rawHeaders[i + 1]}`);
+wss.on('connection', (clientWs) => {
+  let upstreamWs = null;
+  const pendingMessages = [];
+
+  clientWs.on('message', (data, isBinary) => {
+    if (!isBinary && data.toString() === 'Accept: MOTD') {
+      if (!currentStatus.online) {
+        try { clientWs.close(1000); } catch (_) {}
+        return;
       }
-    }
-    upstream.write(lines.join(CRLF) + CRLF + CRLF);
-    if (head && head.length > 0) upstream.write(head);
 
-    clientSocket.pipe(upstream);
-    upstream.pipe(clientSocket);
+      const cleanName = currentStatus.motd1.replace(/&[0-9a-fk-or]/gi, '').trim() || 'Servidor Minecraft';
+      const motdPayload = {
+        name: cleanName,
+        brand: 'lax1dude',
+        vers: 'EaglerXServer/1.1.1',
+        cracked: true,
+        time: Date.now(),
+        uuid: SERVER_UUID,
+        type: 'motd',
+        data: {
+          cache: true,
+          motd: [currentStatus.motd1, currentStatus.motd2],
+          icon: true,
+          online: currentStatus.playersOnline,
+          max: currentStatus.playersMax,
+          players: currentStatus.playerSample
+        }
+      };
+
+      try {
+        clientWs.send(JSON.stringify(motdPayload), { binary: false });
+        clientWs.send(currentStatus.iconRGBA, { binary: true });
+      } catch (_) {}
+      setTimeout(() => {
+        try { clientWs.close(1000); } catch (_) {}
+      }, 100);
+      return;
+    }
+
+    // Conexao real de jogo: abre ponte WebSocket direta para o Velocity (127.0.0.1:25577)
+    if (!upstreamWs) {
+      upstreamWs = new WebSocket(`ws://127.0.0.1:${VELOCITY_PORT}`);
+
+      upstreamWs.on('open', () => {
+        while (pendingMessages.length > 0) {
+          const item = pendingMessages.shift();
+          upstreamWs.send(item.data, { binary: item.isBinary });
+        }
+      });
+
+      upstreamWs.on('message', (upData, upIsBinary) => {
+        if (clientWs.readyState === WebSocket.OPEN) {
+          clientWs.send(upData, { binary: upIsBinary });
+        }
+      });
+
+      upstreamWs.on('close', (code) => {
+        if (clientWs.readyState === WebSocket.OPEN) {
+          clientWs.close(code && code >= 1000 && code <= 4999 ? code : 1000);
+        }
+      });
+
+      upstreamWs.on('error', () => {
+        if (clientWs.readyState === WebSocket.OPEN) {
+          clientWs.close(1011);
+        }
+      });
+    }
+
+    if (upstreamWs.readyState === WebSocket.OPEN) {
+      upstreamWs.send(data, { binary: isBinary });
+    } else if (upstreamWs.readyState === WebSocket.CONNECTING) {
+      pendingMessages.push({ data, isBinary });
+    }
   });
 
-  const closeBoth = () => {
-    if (!clientSocket.destroyed) clientSocket.destroy();
-    if (!upstream.destroyed) upstream.destroy();
-  };
+  clientWs.on('close', () => {
+    if (upstreamWs && upstreamWs.readyState === WebSocket.OPEN) {
+      upstreamWs.close();
+    }
+  });
 
-  upstream.on('error', closeBoth);
-  clientSocket.on('error', closeBoth);
-  upstream.on('close', closeBoth);
-  clientSocket.on('close', closeBoth);
+  clientWs.on('error', () => {
+    if (upstreamWs && upstreamWs.readyState === WebSocket.OPEN) {
+      upstreamWs.close();
+    }
+  });
+});
+
+server.on('upgrade', (req, socket, head) => {
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    wss.emit('connection', ws, req);
+  });
 });
 
 (async () => {
   await syncServerMetadata();
-  setInterval(syncServerMetadata, 15000);
+  setInterval(syncServerMetadata, 10000);
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`[Bridge] Rodando na porta ${PORT} -> encaminhando HTTP/WSS para ${TARGET_TCP}`);
+    console.log(`[Bridge] Rodando na porta ${PORT} -> encaminhando WSS para ${TARGET_TCP}`);
   });
 })();
