@@ -7,7 +7,7 @@ const { spawn } = require('child_process');
 const httpProxy = require('http-proxy');
 
 const PORT = parseInt(process.env.PORT || '10000', 10);
-const INTERNAL_WS_PORT = 25578;
+const VELOCITY_PORT = 25577;
 const TARGET_TCP = (process.env.TARGET_TCP || '127.0.0.1:25565').trim();
 const PROXY_DIR = '/proxy';
 
@@ -18,7 +18,6 @@ const proxy = httpProxy.createProxyServer({
 });
 
 proxy.on('error', (err, req, res) => {
-  console.error('[Proxy Error]', err.message);
   if (res && !res.headersSent && typeof res.writeHead === 'function') {
     res.writeHead(502, { 'Content-Type': 'text/plain' });
     res.end('Proxy iniciando...');
@@ -198,7 +197,7 @@ function applyConfigAndStart(status) {
   const motd2 = status ? status.motd2 : (process.env.SERVER_MOTD_2 || '&7Conectado ao servidor');
 
   const velocityToml = `config-version = "2.7"
-bind = "127.0.0.1:25577"
+bind = "127.0.0.1:${VELOCITY_PORT}"
 motd = "${motd1}"
 show-max-players = ${maxPlayers}
 online-mode = false
@@ -240,9 +239,10 @@ protocol_v5_allowed = true
 `;
   fs.writeFileSync(path.join(PROXY_DIR, 'plugins', 'eaglerxserver', 'settings.toml'), settingsToml);
 
+  // inject_address aponta para a MESMA porta do Velocity (127.0.0.1:25577), onde o plugin injeta o handler WebSocket
   const listenersToml = `[[listener_list]]
 listener_name = "listener0"
-inject_address = "127.0.0.1:${INTERNAL_WS_PORT}"
+inject_address = "127.0.0.1:${VELOCITY_PORT}"
 allow_motd = true
 allow_query = true
 show_motd_player_list = true
@@ -295,27 +295,26 @@ async function syncServerMetadata() {
   }
 }
 
-// Servidor HTTP principal (responde /health para o Anti-Sleep e encaminha HTTP/WS para o EaglerXServer)
+// Servidor HTTP principal (responde /health para o Anti-Sleep e encaminha HTTP/WS para o Velocity na porta 25577)
 const server = http.createServer((req, res) => {
   if (req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ status: 'ok', target: TARGET_TCP }));
   }
   proxy.web(req, res, {
-    target: `http://127.0.0.1:${INTERNAL_WS_PORT}`
+    target: `http://127.0.0.1:${VELOCITY_PORT}`
   });
 });
 
-// Encaminhamento TCP bruto para WebSocket (usando String.fromCharCode(13, 10) para evitar quebra de linha literal)
 const CRLF = String.fromCharCode(13, 10);
 
 server.on('upgrade', (req, clientSocket, head) => {
-  const upstream = net.connect(INTERNAL_WS_PORT, '127.0.0.1', () => {
+  const upstream = net.connect(VELOCITY_PORT, '127.0.0.1', () => {
     const lines = [`${req.method} ${req.url} HTTP/${req.httpVersion}`];
     for (let i = 0; i < req.rawHeaders.length; i += 2) {
       const key = req.rawHeaders[i];
       if (key.toLowerCase() === 'host') {
-        lines.push(`Host: 127.0.0.1:${INTERNAL_WS_PORT}`);
+        lines.push(`Host: 127.0.0.1:${VELOCITY_PORT}`);
       } else {
         lines.push(`${key}: ${req.rawHeaders[i + 1]}`);
       }
