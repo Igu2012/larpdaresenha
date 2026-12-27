@@ -306,10 +306,39 @@ const server = http.createServer((req, res) => {
   });
 });
 
-server.on('upgrade', (req, socket, head) => {
-  proxy.ws(req, socket, head, {
-    target: `http://127.0.0.1:${INTERNAL_WS_PORT}`
+// Encaminhamento TCP bruto para WebSocket (evita drop 1006 com frames binarios do EaglercraftX)
+server.on('upgrade', (req, clientSocket, head) => {
+  const upstream = net.connect(INTERNAL_WS_PORT, '127.0.0.1', () => {
+    let rawHeaders = `${req.method} ${req.url} HTTP/${req.httpVersion}
+`;
+    for (let i = 0; i < req.rawHeaders.length; i += 2) {
+      const key = req.rawHeaders[i];
+      if (key.toLowerCase() === 'host') {
+        rawHeaders += `Host: 127.0.0.1:${INTERNAL_WS_PORT}
+`;
+      } else {
+        rawHeaders += `${key}: ${req.rawHeaders[i + 1]}
+`;
+      }
+    }
+    rawHeaders += '
+';
+    upstream.write(rawHeaders);
+    if (head && head.length > 0) upstream.write(head);
+
+    clientSocket.pipe(upstream);
+    upstream.pipe(clientSocket);
   });
+
+  const closeBoth = () => {
+    if (!clientSocket.destroyed) clientSocket.destroy();
+    if (!upstream.destroyed) upstream.destroy();
+  };
+
+  upstream.on('error', closeBoth);
+  clientSocket.on('error', closeBoth);
+  upstream.on('close', closeBoth);
+  clientSocket.on('close', closeBoth);
 });
 
 (async () => {
