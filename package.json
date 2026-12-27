@@ -1,0 +1,11 @@
+{
+  "name": "larpdaresenha",
+  "version": "2.0.0",
+  "main": "bridge.js",
+  "scripts": {
+    "start": "node bridge.js"
+  },
+  "dependencies": {
+    "http-proxy": "^1.18.1"
+  }
+}
