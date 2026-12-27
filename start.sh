@@ -1,26 +1,15 @@
 #!/bin/sh
 set -e
 
-if [ -z "$TARGET_TCP" ]; then
-  echo "[ERRO] A variavel de ambiente TARGET_TCP nao foi definida!"
-  echo "Configure TARGET_TCP com o IP:PORTA do seu servidor Aternos (ex: seu-servidor.aternos.me:25565)."
-  exit 1
-fi
-
-BACKEND="$TARGET_TCP"
+BACKEND="${TARGET_TCP:-127.0.0.1:25565}"
 WS_PORT="${PORT:-10000}"
 
-echo "[INFO] Configurando proxy na porta ${WS_PORT} -> Backend ${BACKEND}"
-
-# Remove pasta antiga com nome incorreto caso exista
-rm -rf /proxy/plugins/EaglercraftXServer
-
-# Faz o Velocity escutar diretamente na porta exposta pelo Render (0.0.0.0:$PORT)
+# 1. Configura o Velocity
 cat <<EOF > /proxy/velocity.toml
 config-version = "2.7"
 bind = "0.0.0.0:${WS_PORT}"
-motd = "Servidor Eaglercraft"
-show-max-players = 100
+motd = "${SERVER_MOTD_1:-&aServidor Eaglercraft}"
+show-max-players = ${MAX_PLAYERS:-20}
 online-mode = false
 force-key-authentication = false
 prevent-client-proxy-connections = false
@@ -33,33 +22,52 @@ lobby = "${BACKEND}"
 try = ["lobby"]
 
 [forced-hosts]
+
+[advanced]
+connection-timeout = 10000
+read-timeout = 30000
 EOF
 
-echo "segredo123" > /proxy/forwarding.secret
+echo "eagler-aternos-secret" > /proxy/forwarding.secret
 
-LISTENER_CFG="/proxy/plugins/eaglerxserver/listeners.toml"
-
-# Na primeira inicializacao, deixa o plugin gerar os arquivos .toml oficiais
-if [ ! -f "$LISTENER_CFG" ]; then
-  echo "[INFO] Gerando configuracoes padrao do EaglerXServer..."
-  java -Xms256M -Xmx384M -XX:+UseG1GC -jar /proxy/velocity.jar >/dev/null 2>&1 &
-  BOOT_PID=$!
-  TRIES=0
-  while [ ! -f "$LISTENER_CFG" ] && [ $TRIES -lt 30 ]; do
-    sleep 1
-    TRIES=$((TRIES + 1))
-  done
-  kill "$BOOT_PID" 2>/dev/null || true
-  wait "$BOOT_PID" 2>/dev/null || true
+# 2. Cria icone 64x64 padrao caso nao exista um server-icon.png no repo
+if [ ! -f /proxy/server-icon.png ]; then
+  python3 -c 'import base64; open("/proxy/server-icon.png", "wb").write(base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAASklEQVR4nO3PQQ0AIBDAMMC/58MCP7KkVbC7M3tm7wO+N9cAzgBnADPAOcAZwAxwDnAGMAMcA5wBzADnAGcAM8A5wBnADHAO+N4Cy0ECbW4z02oAAAAASUVORK5CYII="))'
 fi
 
-# Injeta o EaglerXServer exatamente no mesmo endereco/porta do Velocity (0.0.0.0:${WS_PORT})
-if [ -f "$LISTENER_CFG" ]; then
-  sed -i "s|inject_address = .*|inject_address = \"0.0.0.0:${WS_PORT}\"|g" "$LISTENER_CFG"
-  echo "[INFO] inject_address atualizado para 0.0.0.0:${WS_PORT} em $LISTENER_CFG"
-else
-  echo "[AVISO] Nao foi possivel encontrar $LISTENER_CFG"
-fi
+# 3. Configura o EaglerXServer (settings.toml e listeners.toml)
+mkdir -p /proxy/plugins/eaglerxserver
 
-echo "[INFO] Iniciando Velocity + EaglerXServer na porta ${WS_PORT}..."
+cat <<EOF > /proxy/plugins/eaglerxserver/settings.toml
+server_name = "${SERVER_NAME:-Servidor Eaglercraft}"
+eagler_login_timeout = 15000
+enable_is_eagler_player_property = false
+use_modernized_channel_names = true
+http_websocket_compression_level = 6
+http_websocket_ping_intervention = true
+
+[protocols]
+min_minecraft_protocol = 3
+max_minecraft_protocol = 340
+max_minecraft_protocol_v5 = -1
+protocol_legacy_allowed = true
+protocol_v3_allowed = true
+protocol_v4_allowed = true
+protocol_v5_allowed = true
+EOF
+
+cat <<EOF > /proxy/plugins/eaglerxserver/listeners.toml
+[[listener_list]]
+listener_name = "listener0"
+inject_address = "0.0.0.0:${WS_PORT}"
+allow_motd = true
+allow_query = true
+show_motd_player_list = true
+server_icon = "server-icon.png"
+server_motd = ["${SERVER_MOTD_1:-&aServidor Eaglercraft}", "${SERVER_MOTD_2:-&7Conectado via Render}"]
+
+[listener_list.ratelimit]
+disable_ratelimit = ["127.0.0.0/8", "::1/128"]
+EOF
+
 exec java -Xms256M -Xmx384M -XX:+UseG1GC -jar /proxy/velocity.jar
