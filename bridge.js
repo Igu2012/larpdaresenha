@@ -11,8 +11,14 @@ const INTERNAL_WS_PORT = 25578;
 const TARGET_TCP = (process.env.TARGET_TCP || '127.0.0.1:25565').trim();
 const PROXY_DIR = '/proxy';
 
-const proxy = httpProxy.createProxyServer({ ws: true });
+const proxy = httpProxy.createProxyServer({
+  ws: true,
+  changeOrigin: false,
+  xfwd: false
+});
+
 proxy.on('error', (err, req, res) => {
+  console.error('[Proxy Error]', err.message);
   if (res && !res.headersSent && typeof res.writeHead === 'function') {
     res.writeHead(502, { 'Content-Type': 'text/plain' });
     res.end('Proxy iniciando...');
@@ -289,14 +295,15 @@ async function syncServerMetadata() {
   }
 }
 
-// Servidor HTTP principal (responde /health para o Anti-Sleep e encaminha WebSockets para o EaglerXServer)
+// Servidor HTTP principal (responde /health para o Anti-Sleep e encaminha HTTP/WS para o EaglerXServer)
 const server = http.createServer((req, res) => {
   if (req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ status: 'ok', target: TARGET_TCP }));
   }
-  res.writeHead(200, { 'Content-Type': 'text/plain' });
-  res.end('Eaglercraft Proxy Online');
+  proxy.web(req, res, {
+    target: `http://127.0.0.1:${INTERNAL_WS_PORT}`
+  });
 });
 
 server.on('upgrade', (req, socket, head) => {
@@ -309,6 +316,6 @@ server.on('upgrade', (req, socket, head) => {
   await syncServerMetadata();
   setInterval(syncServerMetadata, 60000);
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`[Bridge] Rodando na porta ${PORT} -> encaminhando WSS para ${TARGET_TCP}`);
+    console.log(`[Bridge] Rodando na porta ${PORT} -> encaminhando HTTP/WSS para ${TARGET_TCP}`);
   });
 })();
