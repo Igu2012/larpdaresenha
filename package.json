@@ -1,11 +1,13 @@
 {
   "name": "larpdaresenha",
-  "version": "2.0.0",
+  "version": "1.1.0",
+  "description": "Bridge WebSocket para Eaglercraft com sincronizacao real de MOTD, icone e jogadores",
   "main": "bridge.js",
   "scripts": {
     "start": "node bridge.js"
   },
   "dependencies": {
-    "http-proxy": "^1.18.1"
+    "http-proxy": "^1.18.1",
+    "ws": "^8.18.0"
   }
 }
