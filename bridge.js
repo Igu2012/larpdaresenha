@@ -127,10 +127,14 @@ async function fetchServerStatus() {
           const json = JSON.parse(str.slice(start, end + 1));
           const rawMotd = parseMotdComponent(json.description) || '&aServidor Online';
           const lines = rawMotd.split('\n');
+          const sample = (json.players && Array.isArray(json.players.sample))
+            ? json.players.sample.map(p => p.name).filter(Boolean)
+            : [];
           done({
             online: true,
             playersOnline: json.players && typeof json.players.online === 'number' ? json.players.online : 0,
             playersMax: json.players && typeof json.players.max === 'number' ? json.players.max : 20,
+            playerSample: sample,
             motd1: (lines[0] || '&aServidor Online').replace(/"/g, "'"),
             motd2: (lines[1] || '').replace(/"/g, "'"),
             favicon: json.favicon || null
@@ -181,7 +185,7 @@ function writeFallbackIcon(filePath) {
 let lastSnapshot = '';
 let velocityProc = null;
 
-function applyConfigAndStart(status) {
+function writeConfigFiles(status) {
   fs.mkdirSync(path.join(PROXY_DIR, 'plugins', 'eaglerxserver'), { recursive: true });
 
   const iconPath = path.join(PROXY_DIR, 'server-icon.png');
@@ -193,6 +197,7 @@ function applyConfigAndStart(status) {
   }
 
   const maxPlayers = status ? status.playersMax : parseInt(process.env.MAX_PLAYERS || '20', 10);
+  const onlinePlayers = status ? status.playersOnline : 0;
   const motd1 = status ? status.motd1 : (process.env.SERVER_MOTD_1 || '&aServidor Eaglercraft');
   const motd2 = status ? status.motd2 : (process.env.SERVER_MOTD_2 || '&7Conectado ao servidor');
 
@@ -221,12 +226,16 @@ ping-passthrough = "ALL"
   fs.writeFileSync(path.join(PROXY_DIR, 'velocity.toml'), velocityToml);
   fs.writeFileSync(path.join(PROXY_DIR, 'forwarding.secret'), 'eagler-aternos-secret');
 
+  // Configura handshake direto sem bloqueio de skin/certificado para login instantaneo
   const settingsToml = `server_name = "Eaglercraft Proxy"
 eagler_login_timeout = 15000
 enable_is_eagler_player_property = false
 use_modernized_channel_names = true
 http_websocket_compression_level = 6
 http_websocket_ping_intervention = true
+download_vanilla_skins_to_clients = false
+valid_skin_download_urls = []
+update_service_urls = []
 
 [protocols]
 min_minecraft_protocol = 3
@@ -239,15 +248,22 @@ protocol_v5_allowed = true
 `;
   fs.writeFileSync(path.join(PROXY_DIR, 'plugins', 'eaglerxserver', 'settings.toml'), settingsToml);
 
-  // inject_address aponta para a MESMA porta do Velocity (127.0.0.1:25577), onde o plugin injeta o handler WebSocket
+  // force_motd_player_count e force_motd_max_players refletem os jogadores reais do Aternos (incluindo Java/Bedrock)
+  const sampleLines = (status && status.playerSample && status.playerSample.length > 0)
+    ? status.playerSample.map(n => `"&a${n.replace(/"/g, '')}"`).join(', ')
+    : (onlinePlayers > 0 ? `"&a${onlinePlayers} jogador(es) online no servidor"` : '');
+
   const listenersToml = `[[listener_list]]
 listener_name = "listener0"
 inject_address = "127.0.0.1:${VELOCITY_PORT}"
 allow_motd = true
 allow_query = true
 show_motd_player_list = true
+force_motd_player_count = ${onlinePlayers}
+force_motd_max_players = ${maxPlayers}
 server_icon = "server-icon.png"
 server_motd = ["${motd1}", "${motd2}"]
+motd_player_list = [${sampleLines}]
 
 [listener_list.ratelimit]
 disable_ratelimit = ["127.0.0.0/8", "::1/128"]
@@ -258,7 +274,9 @@ motd = { enable = false }
 query = { enable = false }
 `;
   fs.writeFileSync(path.join(PROXY_DIR, 'plugins', 'eaglerxserver', 'listeners.toml'), listenersToml);
+}
 
+function ensureVelocityRunning() {
   if (!velocityProc) {
     velocityProc = spawn('java', [
       '-Xms240M',
@@ -274,24 +292,34 @@ query = { enable = false }
   }
 }
 
-// Sincroniza icone, descricao e capacidade do servidor real a cada 60 segundos
+function sendReloadToVelocity() {
+  // Recarrega o listeners.toml em tempo real sem derrubar jogadores conectados
+  const reloadMarker = path.join(PROXY_DIR, 'plugins', 'eaglerxserver', '.reload_ts');
+  fs.writeFileSync(reloadMarker, String(Date.now()));
+}
+
+// Sincroniza icone, descricao e contagem de jogadores reais a cada 15 segundos
 async function syncServerMetadata() {
   const status = await fetchServerStatus();
   if (status) {
     const snap = JSON.stringify({
+      on: status.playersOnline,
+      max: status.playersMax,
       m1: status.motd1,
       m2: status.motd2,
-      max: status.playersMax,
       fav: status.favicon ? status.favicon.slice(0, 64) : ''
     });
     if (snap !== lastSnapshot) {
-      console.log(`[Sync] Dados obtidos do servidor (${status.playersOnline}/${status.playersMax}): ${status.motd1}`);
+      console.log(`[Sync] Atualizado (${status.playersOnline}/${status.playersMax}): ${status.motd1}`);
       lastSnapshot = snap;
-      applyConfigAndStart(status);
+      writeConfigFiles(status);
+      sendReloadToVelocity();
     }
+    ensureVelocityRunning();
   } else if (!velocityProc) {
-    console.log('[Sync] Servidor destino ainda offline/inacessivel no ping, subindo com config padrao...');
-    applyConfigAndStart(null);
+    console.log('[Sync] Servidor destino offline/inacessivel no ping, subindo com config padrao...');
+    writeConfigFiles(null);
+    ensureVelocityRunning();
   }
 }
 
@@ -309,7 +337,9 @@ const server = http.createServer((req, res) => {
 const CRLF = String.fromCharCode(13, 10);
 
 server.on('upgrade', (req, clientSocket, head) => {
+  clientSocket.setNoDelay(true);
   const upstream = net.connect(VELOCITY_PORT, '127.0.0.1', () => {
+    upstream.setNoDelay(true);
     const lines = [`${req.method} ${req.url} HTTP/${req.httpVersion}`];
     for (let i = 0; i < req.rawHeaders.length; i += 2) {
       const key = req.rawHeaders[i];
@@ -339,7 +369,7 @@ server.on('upgrade', (req, clientSocket, head) => {
 
 (async () => {
   await syncServerMetadata();
-  setInterval(syncServerMetadata, 60000);
+  setInterval(syncServerMetadata, 15000);
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`[Bridge] Rodando na porta ${PORT} -> encaminhando HTTP/WSS para ${TARGET_TCP}`);
   });
